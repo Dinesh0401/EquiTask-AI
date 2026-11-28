@@ -16,7 +16,7 @@ from ..schemas import (
 from .candidate import Candidate, CandidateSet, build_candidates, compute_overlap_pairs
 from .diagnostics import REASON_TEXT, diagnose, detect_cycles
 from .metrics import expected_contribution, overhead_term, risk_term
-from .policy import adaptive_time_limit, configure_solver, version_metadata
+from .policy import adaptive_time_limit, configure_solver, version_metadata, MAX_TIME_LIMIT
 
 SCALE = 1000
 HOUR_SCALE = 10  # tenths of an hour keep CP-SAT arithmetic integral
@@ -76,6 +76,78 @@ def _failure(
     )
 
 
+def _add_hard_constraints(
+    model: cp_model.CpModel,
+    x: dict[tuple[str, str], object],
+    candidates: list[Candidate],
+    problem: AllocationProblem,
+    publishable_tasks: list,
+    effort_by_task: dict[str, int],
+    task_values: dict[str, int],
+) -> None:
+    """Add every non-negotiable hard constraint to a CP-SAT model.
+
+    Used identically by the main solve and every fallback solve so that no
+    hard constraint is ever relaxed in a fallback path.
+
+    Enforces:
+      H3 - required tasks covered exactly; optional tasks best-effort
+      H2 - volunteer capacity (sum of effort <= remaining capacity)
+      H4 - no overlapping windows for the same volunteer
+      H5 - task dependencies
+      H9 - locked assignments frozen unless change_permitted + reconfirmation
+      Consent restrictions are already applied during candidate generation.
+    """
+    candidates_by_task: dict[str, list[Candidate]] = defaultdict(list)
+    candidates_by_volunteer: dict[str, list[Candidate]] = defaultdict(list)
+    for candidate in candidates:
+        candidates_by_task[candidate.task_id].append(candidate)
+        candidates_by_volunteer[candidate.volunteer_id].append(candidate)
+
+    # H3: required tasks covered exactly; optional tasks best-effort.
+    for task in publishable_tasks:
+        matching = [x[(c.volunteer_id, c.task_id)] for c in candidates_by_task.get(task.id, [])]
+        if task.required:
+            model.Add(sum(matching) == task.max_assignees)
+        else:
+            model.Add(sum(matching) <= task.max_assignees)
+
+    # H2: remaining capacity across all proposed tasks.
+    for volunteer in problem.volunteers:
+        remaining = _int((volunteer.capacity_hours - volunteer.committed_hours) * HOUR_SCALE)
+        terms = [
+            effort_by_task[c.task_id] * x[(volunteer.id, c.task_id)]
+            for c in candidates_by_volunteer.get(volunteer.id, [])
+        ]
+        model.Add(sum(terms) <= max(0, remaining))
+
+    # H4: incompatible overlapping windows for the same volunteer.
+    overlaps = compute_overlap_pairs(publishable_tasks)
+    for a_id, b_id in sorted(overlaps):
+        ids_a = {c.volunteer_id for c in candidates_by_task.get(a_id, [])}
+        ids_b = {c.volunteer_id for c in candidates_by_task.get(b_id, [])}
+        for vid in sorted(ids_a & ids_b):
+            model.Add(x[(vid, a_id)] + x[(vid, b_id)] <= 1)
+
+    # H5: dependencies.
+    completed = set(problem.completed_task_ids)
+    for task in publishable_tasks:
+        for dep in task.dependencies:
+            if dep in completed:
+                continue
+            dep_vars = [x[(c.volunteer_id, dep)] for c in candidates_by_task.get(dep, [])]
+            for candidate in candidates_by_task.get(task.id, []):
+                model.Add(x[(candidate.volunteer_id, task.id)] <= sum(dep_vars))
+
+    # H9 / repair: accepted commitments are frozen unless explicitly permitted.
+    locked_pairs = {(a.get("volunteer_id"), a.get("task_id")): a for a in problem.locked_assignments}
+    for (vid, tid), assignment in locked_pairs.items():
+        if (vid, tid) not in x:
+            continue
+        if not (assignment.get("change_permitted") and assignment.get("reconfirmation_recorded")):
+            model.Add(x[(vid, tid)] == 0)
+
+
 def allocate(
     problem: AllocationProblem,
     mode: SolverMode | None = None,
@@ -133,57 +205,19 @@ def allocate(
         candidates_by_task[candidate.task_id].append(candidate)
         candidates_by_volunteer[candidate.volunteer_id].append(candidate)
 
-    # H3: cover required tasks exactly once; optional tasks are best-effort.
-    for task in publishable_tasks:
-        matching = [x[(c.volunteer_id, c.task_id)] for c in candidates_by_task.get(task.id, [])]
-        if task.required:
-            if len(matching) < task.max_assignees:
-                return _failure(
-                    problem,
-                    candidate_set,
-                    SolverStatus.NO_FEASIBLE_PROPOSAL,
-                    ["NO_CANDIDATES"],
-                    [f"Required task {task.id} has fewer hard-safe candidates than required assignees."],
-                    questions,
-                    elapsed(),
-                )
-            model.Add(sum(matching) == task.max_assignees)
-        else:
-            # Optional task: cover as many assignees as possible, up to max_assignees.
-            model.Add(sum(matching) <= task.max_assignees)
-
-    # H2: remaining capacity across all proposed tasks.
+    # Effort per task (scaled tenths of an hour), shared by hard constraints
+    # and the workload-utilization computation below.
     effort_by_task = {t.id: _int(t.effort_hours * HOUR_SCALE) for t in problem.tasks}
-    for volunteer in problem.volunteers:
-        remaining = _int((volunteer.capacity_hours - volunteer.committed_hours) * HOUR_SCALE)
-        terms = [
-            effort_by_task[c.task_id] * x[(volunteer.id, c.task_id)]
-            for c in candidates_by_volunteer.get(volunteer.id, [])
-        ]
-        model.Add(sum(terms) <= max(0, remaining))
 
-    # H4: incompatible overlapping windows for the same volunteer.
-    overlaps = compute_overlap_pairs(publishable_tasks)
-    for a_id, b_id in sorted(overlaps):
-        ids_a = {c.volunteer_id for c in candidates_by_task.get(a_id, [])}
-        ids_b = {c.volunteer_id for c in candidates_by_task.get(b_id, [])}
-        for vid in sorted(ids_a & ids_b):
-            model.Add(x[(vid, a_id)] + x[(vid, b_id)] <= 1)
+    # All non-negotiable hard constraints (identical for main and fallback).
+    _add_hard_constraints(model, x, candidates, problem, publishable_tasks, effort_by_task, task_values)
 
-    # H5: dependencies.
-    completed = set(problem.completed_task_ids)
-    for task in publishable_tasks:
-        for dep in task.dependencies:
-            if dep in completed:
-                continue
-            dep_vars = [x[(c.volunteer_id, dep)] for c in candidates_by_task.get(dep, [])]
-            for candidate in candidates_by_task.get(task.id, []):
-                model.Add(x[(candidate.volunteer_id, task.id)] <= sum(dep_vars))
-
-    # H9 / repair: accepted commitments are frozen unless explicitly permitted.
+    # H9 / repair: change-permitted locked commitments may be broken at a cost.
+    # Non-changeable locked assignments are frozen (x == 0) by _add_hard_constraints.
     disruption_terms: list[object] = []
-    locked_pairs = {(a.get("volunteer_id"), a.get("task_id")): a for a in problem.locked_assignments}
-    for (vid, tid), assignment in locked_pairs.items():
+    for assignment in problem.locked_assignments:
+        vid = assignment.get("volunteer_id")
+        tid = assignment.get("task_id")
         if (vid, tid) not in x:
             continue
         if assignment.get("change_permitted") and assignment.get("reconfirmation_recorded"):
@@ -191,8 +225,6 @@ def allocate(
             z = model.NewBoolVar(f"z_{vid}_{tid}")
             model.Add(z + x[(vid, tid)] <= 1)
             disruption_terms.append(break_cost * z)
-        else:
-            model.Add(x[(vid, tid)] == 0)
 
     # Scaled workload utilization and absolute deviation from the cohort mean.
     util_vars: dict[str, object] = {}
@@ -293,51 +325,17 @@ def allocate(
                 f"fx_{index}_{candidate.volunteer_id}_{candidate.task_id}"
             )
 
-        # Re-add only hard constraints (no fairness objective).
-        candidates_by_task_fb: dict[str, list[Candidate]] = defaultdict(list)
-        candidates_by_volunteer_fb: dict[str, list[Candidate]] = defaultdict(list)
-        for candidate in candidates:
-            candidates_by_task_fb[candidate.task_id].append(candidate)
-            candidates_by_volunteer_fb[candidate.volunteer_id].append(candidate)
-
-        for task in publishable_tasks:
-            matching = [
-                fallback_x[(c.volunteer_id, c.task_id)]
-                for c in candidates_by_task_fb.get(task.id, [])
-            ]
-            if len(matching) < task.max_assignees:
-                continue
-            fallback_model.Add(sum(matching) == task.max_assignees)
-
-        effort_by_task_fb = {t.id: _int(t.effort_hours * HOUR_SCALE) for t in problem.tasks}
-        for volunteer in problem.volunteers:
-            remaining = _int((volunteer.capacity_hours - volunteer.committed_hours) * HOUR_SCALE)
-            terms = [
-                effort_by_task_fb[c.task_id] * fallback_x[(volunteer.id, c.task_id)]
-                for c in candidates_by_volunteer_fb.get(volunteer.id, [])
-            ]
-            fallback_model.Add(sum(terms) <= max(0, remaining))
-
-        overlaps_fb = compute_overlap_pairs(publishable_tasks)
-        for a_id, b_id in sorted(overlaps_fb):
-            ids_a = {c.volunteer_id for c in candidates_by_task_fb.get(a_id, [])}
-            ids_b = {c.volunteer_id for c in candidates_by_task_fb.get(b_id, [])}
-            for vid in sorted(ids_a & ids_b):
-                fallback_model.Add(fallback_x[(vid, a_id)] + fallback_x[(vid, b_id)] <= 1)
-
-        completed_fb = set(problem.completed_task_ids)
-        for task in publishable_tasks:
-            for dep in task.dependencies:
-                if dep in completed_fb:
-                    continue
-                dep_vars = [
-                    fallback_x[(c.volunteer_id, dep)]
-                    for c in candidates_by_task_fb.get(dep, [])
-                ]
-                for candidate in candidates_by_task_fb.get(task.id, []):
-                    fallback_model.Add(
-                        fallback_x[(candidate.volunteer_id, task.id)] <= sum(dep_vars)
-                    )
+        # Re-add only hard constraints (no fairness objective). Uses the same
+        # reusable constraint builder so no hard constraint is ever relaxed.
+        _add_hard_constraints(
+            fallback_model,
+            fallback_x,
+            candidates,
+            problem,
+            publishable_tasks,
+            effort_by_task,
+            task_values,
+        )
 
         if fallback_mode == SolverMode.EFFICIENCY:
             contribution_fb = sum(

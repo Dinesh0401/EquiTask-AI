@@ -191,8 +191,16 @@ class TaskIntakeAgent(BaseAgent[TaskIntakeInput, DraftTask]):
 
     @staticmethod
     def _looks_like_deadline(raw: str) -> bool:
+        lowered = raw.lower()
+        # A deadline keyword alone is not enough; require a month name so
+        # "by Friday" without a concrete date is not treated as concrete.
         markers = ("deadline", "by ", "due", "before ")
-        return any(m in raw.lower() for m in markers)
+        has_keyword = any(m in lowered for m in markers)
+        has_date = any(
+            m in lowered for m in ("january", "february", "march", "april", "may", "june",
+                                   "july", "august", "september", "october", "november", "december")
+        )
+        return has_keyword and has_date
 
     @staticmethod
     def _looks_like_skills(raw: str) -> bool:

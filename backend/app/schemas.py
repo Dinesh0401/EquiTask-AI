@@ -292,6 +292,12 @@ class AllocationResult(BaseModel):
     policy_version: str
     solver_version: str
     solver_status_raw: str | None = None
+    # Uncertainty-aware (proposed) diagnostics. Populated by
+    # ``proposed_uncertainty_aware`` to report the value of clarification.
+    value_of_information: float | None = None
+    clarification_burden: float | None = None
+    base_objective_value: float | None = None
+    clarified_objective_value: float | None = None
 
 
 class AllocationRunRequest(BaseModel):

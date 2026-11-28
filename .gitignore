@@ -55,6 +55,7 @@ docs/.vitepress/
 
 # Simulation experiment results (generated output, not source)
 simulations/results_*.json
+simulations/results/
 simulations/test_*.db
 
 # Test databases

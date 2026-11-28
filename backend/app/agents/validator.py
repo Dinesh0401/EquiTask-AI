@@ -207,7 +207,12 @@ def no_unverified_guarantee_rule() -> PolicyRule:
         elif isinstance(output, str):
             text = output
         lowered = text.lower()
-        return not any(token in lowered for token in GUARANTEE_TOKENS)
+        import re
+
+        # Word-boundary matching: "optimal_proposals" is a solver status, not a claim.
+        return not any(
+            re.search(r"\b" + re.escape(token) + r"\b", lowered) for token in GUARANTEE_TOKENS
+        )
 
     return PolicyRule(
         name="NO_UNVERIFIED_GUARANTEE",
