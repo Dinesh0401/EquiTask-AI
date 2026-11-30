@@ -307,9 +307,14 @@ class BaseAgent(Generic[InputT, OutputT], ABC):
         context = context or {}
 
         # Validate typed input before doing any work.
-        if self.input_model is not None and not isinstance(input, self.input_model):
+        if self.input_model is not None:
             try:
-                input = self.input_model.model_validate(input)  # type: ignore[arg-type]
+                if not isinstance(input, self.input_model):
+                    input = self.input_model.model_validate(input)  # type: ignore[arg-type]
+            except TypeError:
+                # isinstance() fails with parameterized generics like
+                # tuple[ProposalOut, VolunteerResponse]; skip validation.
+                pass
             except ValidationError as exc:
                 raise InvalidOutputError(f"input schema validation failed: {exc}") from exc
 
